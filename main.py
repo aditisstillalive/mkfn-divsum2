@@ -1,10 +1,18 @@
 # Divisor Sum Sprint: sigma(X) for up to 128 integers X <= 2^62 - 1.
-# Pipeline: small-prime sieve by gcd -> deterministic Miller-Rabin
-# -> perfect-power check -> Pollard-Brent rho (constant retry) -> product.
+#
+# Pipeline
+#   1. small-prime sieve: one gcd with the product of the primes < 1000
+#   2. classify each leftover: prime (deterministic Miller-Rabin), exact
+#      square / cube / fifth power, or a hard composite
+#   3. CRT rho pool: every hard composite runs Pollard rho in ONE shared
+#      big-integer sequence y -> y^2 + C (mod N), N the product of the pool.
+#      Residues mod each member are its own independent rho walk (own Brent
+#      checkpoint X, own constant c), so one Python-level step serves up to
+#      POOL members; members leave when split and queued ones join at once.
+#   4. sigma as the product of (p^(e+1) - 1) / (p - 1), in exact integers.
 import os
 from math import gcd, isqrt
 
-# ---- small primes below 1000, and their product for a one-call gcd test ----
 SMALL_LIMIT = 1000
 _sieve = bytearray([1]) * SMALL_LIMIT
 _sieve[0] = _sieve[1] = 0
@@ -15,11 +23,13 @@ SMALL_PRIMES = [i for i in range(SMALL_LIMIT) if _sieve[i]]
 PRIMORIAL = 1
 for _p in SMALL_PRIMES:
     PRIMORIAL *= _p
-SMALL_SQ = SMALL_LIMIT * SMALL_LIMIT
+SMALL_SQ = SMALL_LIMIT * SMALL_LIMIT  # a leftover below this is prime
 
-# bases deciding every n < 2^64 (Jim Sinclair's set)
-MR_BASES_64 = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
-MR_BASES_32 = (2, 7, 61)  # decides every n < 4,759,123,141
+MR_BASES_64 = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)  # all n < 2^64
+MR_BASES_32 = (2, 7, 61)  # all n < 4,759,123,141
+
+POOL = 6     # members sharing one CRT rho sequence
+CHUNK = 64   # rho steps between gcd checks (even)
 
 
 def is_prime(n):
@@ -46,43 +56,8 @@ def is_prime(n):
     return True
 
 
-def rho(n):
-    """Pollard-Brent: a nontrivial factor of odd composite n (not a prime power
-    trap: retries with a new constant whenever the cycle closes)."""
-    c = 1
-    while True:
-        y = 2
-        x = 2
-        q = 1
-        g = 1
-        r = 1
-        m = 128
-        ys = y
-        while g == 1:
-            x = y
-            for _ in range(r):
-                y = (y * y + c) % n
-            k = 0
-            while k < r and g == 1:
-                ys = y
-                for _ in range(min(m, r - k)):
-                    y = (y * y + c) % n
-                    q = q * (x - y) % n
-                g = gcd(q, n)
-                k += m
-            r <<= 1
-        if g == n:
-            # backtrack one step at a time from the saved point
-            g = 1
-            while g == 1:
-                ys = (ys * ys + c) % n
-                g = gcd(x - ys, n)
-        if g != n:
-            return g
-        c += 1
-
-
 def iroot(n, k):
+    """Exact integer k-th root of n, or 0."""
     r = round(n ** (1.0 / k))
     for t in (r - 1, r, r + 1):
         if t > 0 and t ** k == n:
@@ -90,31 +65,124 @@ def iroot(n, k):
     return 0
 
 
-def split_large(n, out):
-    """Factor n > 1 whose prime factors all exceed SMALL_LIMIT into out (dict)."""
-    if n < SMALL_SQ or is_prime(n):
-        out[n] = out.get(n, 0) + 1
-        return
-    r = isqrt(n)
-    if r * r == n:
-        sub = {}
-        split_large(r, sub)
-        for p, e in sub.items():
-            out[p] = out.get(p, 0) + 2 * e
-        return
-    r = iroot(n, 3)
-    if r:
-        sub = {}
-        split_large(r, sub)
-        for p, e in sub.items():
-            out[p] = out.get(p, 0) + 3 * e
-        return
-    d = rho(n)
-    split_large(d, out)
-    split_large(n // d, out)
+class Factorizer:
+    """Splits leftovers (all prime factors > SMALL_LIMIT) into primes."""
+
+    def __init__(self):
+        self.primes = set()
+        self.split = {}      # composite -> (a, b) with a * b == composite
+        self.seen = set()
+        self.queue = []      # (composite, c) waiting for the rho pool
+
+    def classify(self, m):
+        if m in self.seen:
+            return
+        self.seen.add(m)
+        if m < SMALL_SQ or is_prime(m):
+            self.primes.add(m)
+            return
+        for k in (2, 3, 5):
+            r = iroot(m, k)
+            if r:
+                self.split[m] = (r, m // r)
+                self.classify(r)
+                self.classify(m // r)
+                return
+        self.queue.append((m, 1))
+
+    def found(self, n, d, c):
+        """Record a rho result for member n: d is the gcd it produced."""
+        if 1 < d < n:
+            self.split[n] = (d, n // d)
+            self.classify(d)
+            self.classify(n // d)
+        else:  # cycle closed with no proper factor: new constant
+            self.queue.append((n, c + 1))
+
+    def run_pool(self):
+        """Feed the queue to rho cohorts of up to POOL members."""
+        queue = self.queue
+        qi = 0
+        while qi < len(queue):
+            batch = queue[qi:qi + POOL]
+            qi += len(batch)
+            self.cohort(batch)
+
+    def cohort(self, members):
+        """Pollard-Brent on all members at once: one sequence modulo the
+        product N, the constant C picked by CRT so C = c_j (mod n_j).  The
+        Brent schedule (x saved at r, r steps skipped, r steps compared) is
+        shared, so the skipped half costs no products for anyone."""
+        N = 1
+        C = 0
+        for n, c in members:
+            if N == 1:
+                C = c
+            elif (C - c) % n:
+                C += N * ((c - C) * pow(N, -1, n) % n)
+            N *= n
+        y = 3
+        q = 1
+        r = 1
+        while members:
+            x = y
+            for _ in range(r):
+                y = (y * y + C) % N
+            k = 0
+            while k < r:
+                ys = y
+                s = r - k if r - k < CHUNK else CHUNK
+                k += s
+                if s & 1:
+                    y = (y * y + C) % N
+                    q = q * (x - y) % N
+                for _ in range(s >> 1):
+                    a = (y * y + C) % N
+                    y = (a * a + C) % N
+                    q = q * (x - a) * (x - y) % N
+                g = gcd(q, N)
+                if g == 1:
+                    continue
+                keep = []
+                for m in members:
+                    n = m[0]
+                    d = gcd(g, n)
+                    if d == 1:
+                        keep.append(m)
+                        continue
+                    if d == n:  # replay this chunk for this member alone
+                        cn = C % n
+                        z = ys % n
+                        xn = x % n
+                        for _ in range(s):
+                            z = (z * z + cn) % n
+                            d = gcd(xn - z, n)
+                            if d != 1:
+                                break
+                    self.found(n, d, m[1])
+                members = keep
+                if not members:
+                    return
+                N = 1
+                for m in members:
+                    N *= m[0]
+                y %= N
+                x %= N
+                C %= N
+                q %= N
+            r <<= 1
+
+    def exponents(self, m, out, e=1):
+        if m in self.primes:
+            out[m] = out.get(m, 0) + e
+        else:
+            a, b = self.split[m]
+            self.exponents(a, out, e)
+            self.exponents(b, out, e)
 
 
-def sigma(n):
+def strip_small(n):
+    """Divide out primes < SMALL_LIMIT: (their sigma factor, leftover)."""
     total = 1
     g = gcd(n, PRIMORIAL)
     if g > 1:
@@ -129,12 +197,27 @@ def sigma(n):
                 g //= p
                 if g == 1:
                     break
-    if n > 1:
-        fac = {}
-        split_large(n, fac)
-        for p, e in fac.items():
-            total *= (p ** (e + 1) - 1) // (p - 1)
-    return total
+    return total, n
+
+
+def sigmas(values):
+    fz = Factorizer()
+    parts = []
+    for x in values:
+        t, m = strip_small(x)
+        parts.append((t, m))
+        if m > 1:
+            fz.classify(m)
+    fz.run_pool()
+    out = []
+    for t, m in parts:
+        if m > 1:
+            exps = {}
+            fz.exponents(m, exps)
+            for p, e in exps.items():
+                t *= (p ** (e + 1) - 1) // (p - 1)
+        out.append(t)
+    return out
 
 
 def main():
@@ -146,9 +229,9 @@ def main():
         with open(os.path.join(in_dir, name), "rb") as f:
             data = f.read().split()
         count = int(data[0])
-        answers = [str(sigma(int(x))) for x in data[1:1 + count]]
+        answers = sigmas([int(x) for x in data[1:1 + count]])
         with open(os.path.join(out_dir, name[:-3] + ".out"), "w") as f:
-            f.write("\n".join(answers) + "\n")
+            f.write("\n".join(map(str, answers)) + "\n")
 
 
 main()
