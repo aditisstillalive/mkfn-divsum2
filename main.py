@@ -4,11 +4,13 @@
 #   1. small-prime sieve: one gcd with the product of the primes < 1000
 #   2. classify each leftover: prime (deterministic Miller-Rabin), exact
 #      square / cube / fifth power, or a hard composite
-#   3. CRT rho pool: every hard composite runs Pollard rho in ONE shared
-#      big-integer sequence y -> y^2 + C (mod N), N the product of the pool.
-#      Residues mod each member are its own independent rho walk (own Brent
-#      checkpoint X, own constant c), so one Python-level step serves up to
-#      POOL members; members leave when split and queued ones join at once.
+#   3. CRT rho cohorts: up to POOL hard composites run Pollard-Brent in ONE
+#      shared big-integer sequence y -> y^2 + C (mod N), N their product and
+#      C = c_j (mod n_j) by CRT. Residues mod each member are its own rho
+#      walk, so one Python-level step serves the whole cohort, and the shared
+#      Brent schedule skips products in its advance half. Members leave as
+#      they split (N shrinks); a walk that closes with no factor is requeued
+#      with the next constant.
 #   4. sigma as the product of (p^(e+1) - 1) / (p - 1), in exact integers.
 import os
 from math import gcd, isqrt

@@ -16,8 +16,12 @@ positive divisors of each one. It uses Python 3.13 and the standard library only
    A leftover below 1000² is prime without a test.
 3. **Prime powers**: exact integer square and cube roots catch p², p³ and (pq)² before any
    rho run. No floating-point square-root test is used.
-4. **Pollard–Brent rho**: batched gcd with backtracking. When a cycle closes without a factor,
-   it retries with a new constant (`x² + c`).
+4. **CRT rho cohorts**: up to 6 hard composites run Pollard–Brent in one shared sequence
+   modulo their product N. The constant is chosen by CRT, so each member's residue is its own
+   rho walk. One Python step serves the whole cohort, and the shared Brent schedule skips
+   products in its advance half. The gcd runs every 64 steps, with a per-member replay when a
+   chunk catches both factors. A walk that closes without a factor is requeued with the next
+   constant.
 5. **Sum**: the product of (p^(e+1) − 1)/(p − 1). Python integers are exact, so sums past
    2^64 are fine.
 
