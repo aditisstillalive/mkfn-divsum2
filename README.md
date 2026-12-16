@@ -14,7 +14,7 @@ positive divisors of each one. It uses Python 3.13 and the standard library only
 2. **Primality**: deterministic Miller-Rabin. Bases {2, 7, 61} cover n < 4,759,123,141, and
    the 7-base set {2, 325, 9375, 28178, 450775, 9780504, 1795265022} covers every n < 2^64.
    A leftover below 1000² is prime without a test.
-3. **Prime powers**: exact integer square and cube roots catch p², p³ and (pq)² before any
+3. **Prime powers**: exact integer square, cube and fifth roots catch p², p³, p⁵ and (pq)² before any
    rho run. No floating-point square-root test is used.
 4. **CRT rho cohorts**: up to 6 hard composites run Pollard–Brent in one shared sequence
    modulo their product N. The constant is chosen by CRT, so each member's residue is its own

@@ -13,7 +13,7 @@
 #      with the next constant.
 #   4. sigma as the product of (p^(e+1) - 1) / (p - 1), in exact integers.
 import os
-from math import gcd, isqrt
+from math import gcd
 
 SMALL_LIMIT = 1000
 _sieve = bytearray([1]) * SMALL_LIMIT
@@ -106,9 +106,30 @@ class Factorizer:
         queue = self.queue
         qi = 0
         while qi < len(queue):
-            batch = queue[qi:qi + POOL]
-            qi += len(batch)
-            self.cohort(batch)
+            # members must be pairwise coprime so the CRT constant exists;
+            # a shared factor between two of them splits both for free
+            batch = []
+            while len(batch) < POOL and qi < len(queue):
+                n, c = queue[qi]
+                qi += 1
+                for i, (a, ca) in enumerate(batch):
+                    d = gcd(a, n)
+                    if d == 1:
+                        continue
+                    if d == n:          # n divides a: split a, keep n queued
+                        del batch[i]
+                        self.found(a, n, ca)
+                        queue.append((n, c))
+                    else:               # d < n: split n now
+                        self.found(n, d, c)
+                        if d < a:
+                            del batch[i]
+                            self.found(a, d, ca)
+                    break
+                else:
+                    batch.append((n, c))
+            if batch:
+                self.cohort(batch)
 
     def cohort(self, members):
         """Pollard-Brent on all members at once: one sequence modulo the
